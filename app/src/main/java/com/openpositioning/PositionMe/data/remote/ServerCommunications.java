@@ -20,6 +20,7 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
@@ -39,6 +40,8 @@ import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -88,12 +91,25 @@ public class ServerCommunications implements Observable {
     // Static constants necessary for communications
     private static final String userKey = BuildConfig.OPENPOSITIONING_API_KEY;
     private static final String masterKey = BuildConfig.OPENPOSITIONING_MASTER_KEY;
+    
+    // 🆕 Proto 2.0: Upload URL format with campaign + master key
+    // For Murchison House: campaign = "murchison_house"
     private static final String uploadURL =
+            "https://openpositioning.org/api/live/trajectory/upload/murchison_house/" + userKey + "/?key=" + masterKey;
+    
+    // Legacy upload URL (kept for reference)
+    private static final String uploadURL_Legacy =
             "https://openpositioning.org/api/live/trajectory/upload/" + userKey
                     + "/?key=" + masterKey;
+    
     private static final String downloadURL =
             "https://openpositioning.org/api/live/trajectory/download/" + userKey
                     + "?skip=0&limit=30&key=" + masterKey;
+
+    // 室内地图请求 URL
+    private static final String floorPlanURL =
+            "https://openpositioning.org/api/live/floorplan/request?key=" + masterKey;
+
     private static final String infoRequestURL =
             "https://openpositioning.org/api/live/users/trajectories/" + userKey
                     + "?key=" + masterKey;
@@ -129,6 +145,43 @@ public class ServerCommunications implements Observable {
      */
     public void sendTrajectory(Traj.Trajectory trajectory){
         logDataSize(trajectory);
+        
+        // Debug: Print the actual start_timestamp value
+        Log.i("ServerCommunications", "=== TIMESTAMP DEBUG ===");
+        Log.i("ServerCommunications", "start_timestamp in trajectory: " + trajectory.getStartTimestamp());
+        Log.i("ServerCommunications", "System.currentTimeMillis() now: " + System.currentTimeMillis());
+        Log.i("ServerCommunications", "Trajectory byte size: " + trajectory.toByteArray().length);
+        
+        // 🆕 Proto 2.0 Validation (Proto fields set by SensorFusion)
+        Log.i("ServerCommunications", "=== 🆕 Proto 2.0 Validation ===");
+        Log.i("ServerCommunications", "Trajectory Version: 2.0 (Proto 2.0 format)");
+        Log.i("ServerCommunications", "Trajectory ID: [see SensorFusion logs] (set by SensorFusion.startRecording)");
+        Log.i("ServerCommunications", "Campaign: murchison_house (hardcoded in upload URL)");
+        Log.i("ServerCommunications", "Upload URL: " + uploadURL);
+        
+        // 🆕 WiFi Throttling Check
+        Log.i("ServerCommunications", "=== WiFi Configuration Check ===");
+        try {
+            int throttleStatus = android.provider.Settings.Global.getInt(
+                this.context.getContentResolver(), 
+                "wifi_scan_throttle_enabled", 
+                -1
+            );
+            if (throttleStatus > 0) {
+                Log.w("ServerCommunications", "⚠️ WARNING: WiFi Throttling is ENABLED!");
+                Log.w("ServerCommunications", "   Please disable it in Developer Options for optimal data collection.");
+                Log.w("ServerCommunications", "   Settings > Developer Options > WiFi scan throttling (disable)");
+                // Show in-app toast for user awareness
+                new Handler(Looper.getMainLooper()).post(() ->
+                        Toast.makeText(context, "⚠️ WiFi Throttling: Check Developer Options!", Toast.LENGTH_LONG).show());
+            } else if (throttleStatus == 0) {
+                Log.i("ServerCommunications", "✅ WiFi Throttling is DISABLED (good for data collection)");
+            } else {
+                Log.i("ServerCommunications", "❓ WiFi Throttling status could not be determined");
+            }
+        } catch (Exception e) {
+            Log.i("ServerCommunications", "ℹ️ Could not check WiFi Throttling setting: " + e.getMessage());
+        }
 
         // Convert the trajectory to byte array
         byte[] binaryTrajectory = trajectory.toByteArray();
@@ -164,14 +217,30 @@ public class ServerCommunications implements Observable {
 
         // Check connections available before sending data
         checkNetworkStatus();
+        
+        // 🆕 Log network status
+        Log.i("ServerCommunications", "=== 📡 Network Status Check ===");
+        Log.i("ServerCommunications", "WiFi Connected: " + this.isWifiConn);
+        Log.i("ServerCommunications", "Mobile Connected: " + this.isMobileConn);
 
         // Check if user preference allows for syncing with mobile data
         // TODO: add sync delay and enforce settings
         boolean enableMobileData = this.settings.getBoolean("mobile_sync", false);
+        Log.i("ServerCommunications", "Mobile Sync Enabled: " + enableMobileData);
+        
         // Check if device is connected to WiFi or to mobile data with enabled preference
         if(this.isWifiConn || (enableMobileData && isMobileConn)) {
+            Log.i("ServerCommunications", "✅ Network check passed - proceeding with upload");
             // Instantiate client for HTTP requests
             OkHttpClient client = new OkHttpClient();
+
+            // 🆕 Log upload details
+            Log.i("ServerCommunications", "=== 📤 Upload Details ===");
+            Log.i("ServerCommunications", "File name: " + file.getName());
+            Log.i("ServerCommunications", "File size: " + (file.length() / 1024) + " KB");
+            Log.i("ServerCommunications", "Upload URL: " + uploadURL);
+            Log.i("ServerCommunications", "Protocol Accept: " + PROTOCOL_ACCEPT_TYPE);
+            Log.i("ServerCommunications", "Protocol Content-Type: " + PROTOCOL_CONTENT_TYPE);
 
             // Creaet a equest body with a file to upload in multipart/form-data format
             RequestBody requestBody = new MultipartBody.Builder().setType(MultipartBody.FORM)
@@ -183,6 +252,8 @@ public class ServerCommunications implements Observable {
             Request request = new Request.Builder().url(uploadURL).post(requestBody)
                     .addHeader("accept", PROTOCOL_ACCEPT_TYPE)
                     .addHeader("Content-Type", PROTOCOL_CONTENT_TYPE).build();
+            
+            Log.i("ServerCommunications", "🚀 Sending POST request...");
 
             // Enqueue the request to be executed asynchronously and handle the response
             client.newCall(request).enqueue(new Callback() {
@@ -190,7 +261,19 @@ public class ServerCommunications implements Observable {
                 // Handle failure to get response from the server
                 @Override public void onFailure(Call call, IOException e) {
                     e.printStackTrace();
-                    System.err.println("Failure to get response");
+                    
+                    // 🆕 Detailed error logging
+                    Log.e("ServerCommunications", "❌ UPLOAD FAILED - Network Error");
+                    Log.e("ServerCommunications", "Error Type: " + e.getClass().getSimpleName());
+                    Log.e("ServerCommunications", "Error Message: " + e.getMessage());
+                    Log.e("ServerCommunications", "Error Cause: " + (e.getCause() != null ? e.getCause().toString() : "Unknown"));
+                    
+                    // Print full stack trace
+                    StringWriter sw = new StringWriter();
+                    e.printStackTrace(new java.io.PrintWriter(sw));
+                    Log.e("ServerCommunications", "Stack Trace:\n" + sw.toString());
+                    
+                    System.err.println("Failure to get response: " + e.getMessage());
                     // Delete the local file and set success to false
                     //file.delete();
                     success = false;
@@ -217,8 +300,20 @@ public class ServerCommunications implements Observable {
                             //file.delete();
 //                            System.err.println("POST error response: " + responseBody.string());
 
-                            String errorBody = responseBody.string();
+                            String errorBody = responseBody != null ? responseBody.string() : "(no response body)";
                             infoResponse = "Upload failed: " + errorBody;
+                            
+                            // 🆕 Detailed error logging
+                            Log.e("ServerCommunications", "❌ UPLOAD FAILED - HTTP Error");
+                            Log.e("ServerCommunications", "HTTP Status Code: " + response.code() + " " + response.message());
+                            Log.e("ServerCommunications", "Response Headers:");
+                            for (int i = 0; i < response.headers().size(); i++) {
+                                Log.e("ServerCommunications", "  " + response.headers().name(i) + ": " + response.headers().value(i));
+                            }
+                            Log.e("ServerCommunications", "Response Body: " + errorBody);
+                            Log.e("ServerCommunications", "Request URL was: " + uploadURL);
+                            Log.e("ServerCommunications", "File uploaded: " + file.getName() + " (" + (file.length()/1024) + " KB)");
+                            
                             new Handler(Looper.getMainLooper()).post(() ->
                                     Toast.makeText(context, infoResponse, Toast.LENGTH_SHORT).show()); // show error message to users
 
@@ -227,14 +322,21 @@ public class ServerCommunications implements Observable {
                             notifyObservers(1);
                             throw new IOException("Unexpected code " + response);
                         }
+                        
+                        // 🆕 Log successful response
+                        Log.i("ServerCommunications", "✅ UPLOAD SUCCESSFUL");
+                        Log.i("ServerCommunications", "HTTP Status: " + response.code() + " " + response.message());
 
                         // Print the response headers
                         Headers responseHeaders = response.headers();
                         for (int i = 0, size = responseHeaders.size(); i < size; i++) {
                             System.out.println(responseHeaders.name(i) + ": " + responseHeaders.value(i));
+                            Log.i("ServerCommunications", "  Response Header: " + responseHeaders.name(i) + ": " + responseHeaders.value(i));
                         }
                         // Print a confirmation of a successful POST to API
-                        System.out.println("Successful post response: " + responseBody.string());
+                        String successBody = responseBody != null ? responseBody.string() : "";
+                        System.out.println("Successful post response: " + successBody);
+                        Log.i("ServerCommunications", "Response Body: " + (successBody.isEmpty() ? "(empty body)" : successBody));
 
                         System.out.println("Get file: " + file.getName());
                         String originalPath = file.getAbsolutePath();
@@ -261,6 +363,20 @@ public class ServerCommunications implements Observable {
         else {
             // If the device is not connected to network or allowed to send, do not send trajectory
             // and notify observers and user
+            
+            // 🆕 Detailed network status logging
+            Log.e("ServerCommunications", "❌ UPLOAD FAILED - No Network Connection");
+            Log.e("ServerCommunications", "Reason:");
+            if (!this.isWifiConn && !this.isMobileConn) {
+                Log.e("ServerCommunications", "  - Device is not connected to any network (WiFi or Mobile)");
+            } else if (!this.isWifiConn && this.isMobileConn && !enableMobileData) {
+                Log.e("ServerCommunications", "  - Only Mobile data available but 'mobile_sync' setting is disabled");
+                Log.e("ServerCommunications", "  - Enable it in Settings > Preferences > Mobile Sync");
+            }
+            Log.e("ServerCommunications", "WiFi Connected: " + this.isWifiConn);
+            Log.e("ServerCommunications", "Mobile Connected: " + this.isMobileConn);
+            Log.e("ServerCommunications", "Mobile Sync Enabled: " + enableMobileData);
+            
             System.err.println("No uploading allowed right now!");
             success = false;
             notifyObservers(1);
@@ -463,12 +579,12 @@ public class ServerCommunications implements Observable {
 
     /**
      * Perform API request for downloading a Trajectory uploaded to the server. The trajectory is
-     * retrieved from a zip file, with the method accepting a position argument specifying the
-     * trajectory to be downloaded. The trajectory is then converted to a protobuf object and
-     * then to a JSON string to be downloaded to the device's Downloads folder.
+     * retrieved from a zip file, matching by trajectory ID to ensure the correct file is downloaded.
+     * The trajectory is then converted to a protobuf object and then to a JSON string to be 
+     * downloaded to the device's Downloads folder.
      *
-     * @param position the position of the trajectory in the zip file to retrieve
-     * @param id the ID of the trajectory
+     * @param position the position of the trajectory in the UI list (used as fallback)
+     * @param id the ID of the trajectory (primary matching criterion)
      * @param dateSubmitted the date the trajectory was submitted
      */
     public void downloadTrajectory(int position, String id, String dateSubmitted) {
@@ -484,10 +600,16 @@ public class ServerCommunications implements Observable {
                 .get()
                 .build();
 
+        Log.i("ServerCommunications", "=== DOWNLOAD DEBUG ===");
+        Log.i("ServerCommunications", "Requested trajectory ID: " + id);
+        Log.i("ServerCommunications", "Date submitted: " + dateSubmitted);
+        Log.i("ServerCommunications", "UI position (fallback): " + position);
+
         // Enqueue the GET request for asynchronous execution
         client.newCall(request).enqueue(new okhttp3.Callback() {
             @Override
             public void onFailure(Call call, IOException e) {
+                Log.e("ServerCommunications", "Download request failed: " + e.getMessage());
                 e.printStackTrace();
             }
 
@@ -496,37 +618,81 @@ public class ServerCommunications implements Observable {
                 try (ResponseBody responseBody = response.body()) {
                     if (!response.isSuccessful()) throw new IOException("Unexpected code " + response);
 
-                    // Extract the nth entry from the zip
-                    InputStream inputStream = responseBody.byteStream();
-                    ZipInputStream zipInputStream = new ZipInputStream(inputStream);
-
-                    java.util.zip.ZipEntry zipEntry;
-                    int zipCount = 0;
-                    while ((zipEntry = zipInputStream.getNextEntry()) != null) {
-                        if (zipCount == position) {
-                            // break if zip entry position matches the desired position
-                            break;
+                    // Read all bytes from response to allow multiple passes through zip
+                    byte[] responseBytes = responseBody.bytes();
+                    
+                    // First pass: try to find trajectory by matching zip entry name with ID
+                    Traj.Trajectory receivedTrajectory = null;
+                    String matchedEntryName = null;
+                    
+                    try (ZipInputStream zipInputStream = new ZipInputStream(new java.io.ByteArrayInputStream(responseBytes))) {
+                        java.util.zip.ZipEntry zipEntry;
+                        int zipCount = 0;
+                        
+                        while ((zipEntry = zipInputStream.getNextEntry()) != null) {
+                            String entryName = zipEntry.getName();
+                            Log.d("ServerCommunications", "Zip entry [" + zipCount + "]: " + entryName);
+                            
+                            // Check if entry name contains the trajectory ID
+                            if (entryName.contains(id) || entryName.contains("_" + id + "_") || 
+                                entryName.endsWith("_" + id + ".zip") || entryName.equals(id)) {
+                                Log.i("ServerCommunications", "Found matching entry by ID: " + entryName);
+                                
+                                ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
+                                byte[] buffer = new byte[1024];
+                                int bytesRead;
+                                while ((bytesRead = zipInputStream.read(buffer)) != -1) {
+                                    byteArrayOutputStream.write(buffer, 0, bytesRead);
+                                }
+                                
+                                byte[] byteArray = byteArrayOutputStream.toByteArray();
+                                receivedTrajectory = Traj.Trajectory.parseFrom(byteArray);
+                                matchedEntryName = entryName;
+                                break;
+                            }
+                            zipCount++;
                         }
-                        zipCount++;
                     }
-
-                    // Initialise a byte array output stream
-                    ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
-
-                    // Read the zipped data and write it to the byte array output stream
-                    byte[] buffer = new byte[1024];
-                    int bytesRead;
-                    while ((bytesRead = zipInputStream.read(buffer)) != -1) {
-                        byteArrayOutputStream.write(buffer, 0, bytesRead);
+                    
+                    // If no match by ID found, fall back to position-based extraction
+                    if (receivedTrajectory == null) {
+                        Log.w("ServerCommunications", "No match by ID, falling back to position: " + position);
+                        
+                        try (ZipInputStream zipInputStream = new ZipInputStream(new java.io.ByteArrayInputStream(responseBytes))) {
+                            java.util.zip.ZipEntry zipEntry;
+                            int zipCount = 0;
+                            
+                            while ((zipEntry = zipInputStream.getNextEntry()) != null) {
+                                if (zipCount == position) {
+                                    matchedEntryName = zipEntry.getName();
+                                    Log.i("ServerCommunications", "Using position fallback, entry: " + matchedEntryName);
+                                    
+                                    ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
+                                    byte[] buffer = new byte[1024];
+                                    int bytesRead;
+                                    while ((bytesRead = zipInputStream.read(buffer)) != -1) {
+                                        byteArrayOutputStream.write(buffer, 0, bytesRead);
+                                    }
+                                    
+                                    byte[] byteArray = byteArrayOutputStream.toByteArray();
+                                    receivedTrajectory = Traj.Trajectory.parseFrom(byteArray);
+                                    break;
+                                }
+                                zipCount++;
+                            }
+                        }
                     }
-
-
-                    // Convert the byte array to protobuf
-                    byte[] byteArray = byteArrayOutputStream.toByteArray();
-                    Traj.Trajectory receivedTrajectory = Traj.Trajectory.parseFrom(byteArray);
+                    
+                    if (receivedTrajectory == null) {
+                        Log.e("ServerCommunications", "Failed to find trajectory in zip file");
+                        return;
+                    }
 
                     // Inspect the size of the received trajectory
                     logDataSize(receivedTrajectory);
+                    
+                    Log.i("ServerCommunications", "Downloaded trajectory ID: " + receivedTrajectory.getTrajectoryId());
+                    Log.i("ServerCommunications", "Downloaded from entry: " + matchedEntryName);
 
                     // Print a message in the console
                     long startTimestamp = receivedTrajectory.getStartTimestamp();
@@ -543,15 +709,9 @@ public class ServerCommunications implements Observable {
                         String receivedTrajectoryString = JsonFormat.printer().print(receivedTrajectory);
                         fileWriter.write(receivedTrajectoryString);
                         fileWriter.flush();
-                        System.err.println("Received trajectory stored in: " + file.getAbsolutePath());
+                        Log.i("ServerCommunications", "Received trajectory stored in: " + file.getAbsolutePath());
                     } catch (IOException ee) {
-                        System.err.println("Trajectory download failed");
-                    } finally {
-                        // Close all streams and entries to release resources
-                        zipInputStream.closeEntry();
-                        byteArrayOutputStream.close();
-                        zipInputStream.close();
-                        inputStream.close();
+                        Log.e("ServerCommunications", "Trajectory download failed: " + ee.getMessage());
                     }
 
                     // Save the download record
@@ -623,11 +783,11 @@ public class ServerCommunications implements Observable {
 
     private void logDataSize(Traj.Trajectory trajectory) {
         Log.i("ServerCommunications", "IMU Data size: " + trajectory.getImuDataCount());
-        Log.i("ServerCommunications", "Position Data size: " + trajectory.getPositionDataCount());
+        Log.i("ServerCommunications", "Magnetometer Data size: " + trajectory.getMagnetometerDataCount());
         Log.i("ServerCommunications", "Pressure Data size: " + trajectory.getPressureDataCount());
         Log.i("ServerCommunications", "Light Data size: " + trajectory.getLightDataCount());
         Log.i("ServerCommunications", "GNSS Data size: " + trajectory.getGnssDataCount());
-        Log.i("ServerCommunications", "WiFi Data size: " + trajectory.getWifiDataCount());
+        Log.i("ServerCommunications", "WiFi Fingerprints size: " + trajectory.getWifiFingerprintsCount());
         Log.i("ServerCommunications", "APS Data size: " + trajectory.getApsDataCount());
         Log.i("ServerCommunications", "PDR Data size: " + trajectory.getPdrDataCount());
     }
@@ -664,4 +824,45 @@ public class ServerCommunications implements Observable {
             }
         }
     }
+
+
+
+    /**
+     * Request nearby indoor map data.
+     * Use OkHttp to send asynchronous requests.
+     *
+     * @param latitude Current latitude
+     * @param longitude Current longitude
+     * @param callback Callback interfaces are used to handle success or failure responses.
+     */
+    public void downloadFloorPlan(double latitude, double longitude, Callback callback) {
+        OkHttpClient client = new OkHttpClient();
+
+        // Build the request body
+        // Construct a JSON to send latitude and longitude coordinates
+        JSONObject jsonBody = new JSONObject();
+        try {
+            jsonBody.put("latitude", latitude);
+            jsonBody.put("longitude", longitude);
+            // WiFi fingerprint data can be added as needed.
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+
+        RequestBody requestBody = RequestBody.create(
+                MediaType.parse("application/json; charset=utf-8"),
+                jsonBody.toString()
+        );
+
+        // Create a POST request
+        Request request = new Request.Builder()
+                .url(floorPlanURL)
+                .post(requestBody)
+                .addHeader("accept", PROTOCOL_ACCEPT_TYPE)
+                .build();
+
+        // Execute request
+        client.newCall(request).enqueue(callback);
+    }
+
 }

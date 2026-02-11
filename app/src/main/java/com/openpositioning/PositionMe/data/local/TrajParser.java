@@ -92,16 +92,141 @@ public class TrajParser {
         public float rotationVectorX, rotationVectorY, rotationVectorZ, rotationVectorW; // Rotation quaternion
     }
 
+    /** Helper class matching the protobuf JSON nested structure for IMU data. */
+    private static class ImuJsonRecord {
+        public long relativeTimestamp;
+        public Vector3Json acc;
+        public Vector3Json gyr;
+        public QuaternionJson rotationVector;
+        public int stepCount;
+    }
+
+    private static class Vector3Json {
+        public float x, y, z;
+    }
+
+    private static class QuaternionJson {
+        public float x, y, z, w;
+    }
+
+    /** Helper class matching the protobuf JSON nested structure for GNSS data. */
+    private static class GnssJsonRecord {
+        public GnssPositionJson position;
+        public float accuracy;
+        public float speed;
+        public float bearing;
+        public String provider;
+    }
+
+    private static class GnssPositionJson {
+        public long relativeTimestamp;
+        public double latitude, longitude;
+        public double altitude;
+        public String floor;
+    }
+
     /** Represents a Pedestrian Dead Reckoning (PDR) data record storing position shifts over time. */
     private static class PdrRecord {
         public long relativeTimestamp;
         public float x, y; // Position relative to the starting point
     }
 
+    /** 🆕 Represents a Fused Position record with absolute lat/lng from recording */
+    private static class FusedPositionRecord {
+        public long relativeTimestamp;
+        public double latitude, longitude;
+    }
+
     /** Represents a GNSS (Global Navigation Satellite System) data record with latitude/longitude. */
     private static class GnssRecord {
         public long relativeTimestamp;
         public double latitude, longitude; // GNSS coordinates
+    }
+
+    /**
+     * Extracts the initial recording position from a trajectory JSON file.
+     * <p>
+     * This quickly reads the file to find the original recording location, using these priorities:
+     * 1. {@code initialPosition} field (set when the user marked their start location during recording)
+     * 2. First GNSS reading from {@code gnssData} (absolute GPS coordinates captured during recording)
+     * 3. Returns {@code null} if neither is available
+     * </p>
+     *
+     * @param filePath Path to the trajectory JSON file.
+     * @return A {@link LatLng} representing the recording's initial position, or null if unavailable.
+     */
+    public static LatLng extractInitialPosition(String filePath) {
+        try {
+            File file = new File(filePath);
+            if (!file.exists() || !file.canRead()) {
+                Log.e(TAG, "Cannot read file for initial position extraction: " + filePath);
+                return null;
+            }
+
+            BufferedReader br = new BufferedReader(new FileReader(file));
+            JsonObject root = new JsonParser().parse(br).getAsJsonObject();
+            br.close();
+
+            // Log what top-level fields the file contains for diagnostics
+            Log.i(TAG, "extractInitialPosition: file has keys: " + root.keySet());
+
+            // Priority 1: Try "initialPosition" field (protobuf camelCase of initial_position)
+            if (root.has("initialPosition") && root.get("initialPosition").isJsonObject()) {
+                JsonObject initPos = root.getAsJsonObject("initialPosition");
+                double lat = initPos.has("latitude") ? initPos.get("latitude").getAsDouble() : 0.0;
+                double lng = initPos.has("longitude") ? initPos.get("longitude").getAsDouble() : 0.0;
+                Log.i(TAG, "extractInitialPosition: initialPosition field found: lat=" + lat + ", lng=" + lng);
+                if (lat != 0.0 || lng != 0.0) {
+                    return new LatLng(lat, lng);
+                }
+            } else {
+                Log.i(TAG, "extractInitialPosition: no 'initialPosition' field in file");
+            }
+
+            // Priority 2: Try first GNSS reading from gnssData array
+            if (root.has("gnssData") && root.get("gnssData").isJsonArray()) {
+                JsonArray gnssArray = root.getAsJsonArray("gnssData");
+                Log.i(TAG, "extractInitialPosition: gnssData array has " + gnssArray.size() + " entries");
+                for (int i = 0; i < gnssArray.size(); i++) {
+                    JsonObject gnssEntry = gnssArray.get(i).getAsJsonObject();
+                    if (gnssEntry.has("position") && gnssEntry.get("position").isJsonObject()) {
+                        JsonObject pos = gnssEntry.getAsJsonObject("position");
+                        double lat = pos.has("latitude") ? pos.get("latitude").getAsDouble() : 0.0;
+                        double lng = pos.has("longitude") ? pos.get("longitude").getAsDouble() : 0.0;
+                        if (lat != 0.0 || lng != 0.0) {
+                            Log.i(TAG, "extractInitialPosition: found GNSS at index " + i + ": " + lat + ", " + lng);
+                            return new LatLng(lat, lng);
+                        }
+                    }
+                }
+                Log.w(TAG, "extractInitialPosition: gnssData exists but all entries have 0,0 coordinates");
+            } else {
+                Log.w(TAG, "extractInitialPosition: no 'gnssData' array in file");
+            }
+
+            // Priority 3: Try correctedPositions
+            if (root.has("correctedPositions") && root.get("correctedPositions").isJsonArray()) {
+                JsonArray corrected = root.getAsJsonArray("correctedPositions");
+                Log.i(TAG, "extractInitialPosition: correctedPositions array has " + corrected.size() + " entries");
+                if (corrected.size() > 0) {
+                    JsonObject pos = corrected.get(0).getAsJsonObject();
+                    double lat = pos.has("latitude") ? pos.get("latitude").getAsDouble() : 0.0;
+                    double lng = pos.has("longitude") ? pos.get("longitude").getAsDouble() : 0.0;
+                    if (lat != 0.0 || lng != 0.0) {
+                        Log.i(TAG, "extractInitialPosition: from correctedPositions: " + lat + ", " + lng);
+                        return new LatLng(lat, lng);
+                    }
+                }
+            } else {
+                Log.i(TAG, "extractInitialPosition: no 'correctedPositions' array in file");
+            }
+
+            Log.w(TAG, "No initial position found in trajectory file. " +
+                    "Future recordings will save the start position automatically.");
+        } catch (Exception e) {
+            Log.e(TAG, "Error extracting initial position from file: " + e.getMessage(), e);
+        }
+        return null;
     }
 
     /**
@@ -146,6 +271,57 @@ public class TrajParser {
             Log.i(TAG, "Successfully read trajectory file: " + filePath);
 
             long startTimestamp = root.has("startTimestamp") ? root.get("startTimestamp").getAsLong() : 0;
+
+            // 🆕 Try to parse fused positions first (accurate replay from recording)
+            List<FusedPositionRecord> fusedList = parseFusedPositions(root.getAsJsonArray("fusedPositions"));
+            
+            if (!fusedList.isEmpty()) {
+                // Use fused positions for accurate replay
+                Log.i(TAG, "Using fused positions for replay: " + fusedList.size() + " points");
+                
+                List<ImuRecord> imuList = parseImuData(root.getAsJsonArray("imuData"));
+                List<GnssRecord> gnssList = parseGnssData(root.getAsJsonArray("gnssData"));
+                
+                for (int i = 0; i < fusedList.size(); i++) {
+                    FusedPositionRecord fused = fusedList.get(i);
+                    
+                    ImuRecord closestImu = findClosestImuRecord(imuList, fused.relativeTimestamp);
+                    float orientationDeg = closestImu != null ? computeOrientationFromRotationVector(
+                            closestImu.rotationVectorX,
+                            closestImu.rotationVectorY,
+                            closestImu.rotationVectorZ,
+                            closestImu.rotationVectorW,
+                            context
+                    ) : 0f;
+                    
+                    float speed = 0f;
+                    if (i > 0) {
+                        FusedPositionRecord prev = fusedList.get(i - 1);
+                        double dt = (fused.relativeTimestamp - prev.relativeTimestamp) / 1000.0;
+                        double dx = fused.longitude - prev.longitude;
+                        double dy = fused.latitude - prev.latitude;
+                        // Approximate distance in meters (rough conversion)
+                        double distance = Math.sqrt(dx * dx + dy * dy) * 111139;
+                        if (dt > 0) speed = (float) (distance / dt);
+                    }
+                    
+                    LatLng fusedLocation = new LatLng(fused.latitude, fused.longitude);
+                    
+                    GnssRecord closestGnss = findClosestGnssRecord(gnssList, fused.relativeTimestamp);
+                    LatLng gnssLocation = closestGnss != null ?
+                            new LatLng(closestGnss.latitude, closestGnss.longitude) : null;
+                    
+                    result.add(new ReplayPoint(fusedLocation, gnssLocation, orientationDeg,
+                            speed, fused.relativeTimestamp));
+                }
+                
+                Collections.sort(result, Comparator.comparingLong(rp -> rp.timestamp));
+                Log.i(TAG, "Final ReplayPoints count (from fused): " + result.size());
+                return result;
+            }
+            
+            // Fallback: Use PDR-based calculation (legacy behavior)
+            Log.i(TAG, "No fused positions found, using PDR-based calculation");
 
             List<ImuRecord> imuList = parseImuData(root.getAsJsonArray("imuData"));
             List<PdrRecord> pdrList = parsePdrData(root.getAsJsonArray("pdrData"));
@@ -199,14 +375,36 @@ public class TrajParser {
 
         return result;
     }
-/** Parses IMU data from JSON. */
+/** Parses IMU data from JSON - handles protobuf nested structure. */
 private static List<ImuRecord> parseImuData(JsonArray imuArray) {
     List<ImuRecord> imuList = new ArrayList<>();
     if (imuArray == null) return imuList;
     Gson gson = new Gson();
     for (int i = 0; i < imuArray.size(); i++) {
-        ImuRecord record = gson.fromJson(imuArray.get(i), ImuRecord.class);
-        imuList.add(record);
+        try {
+            ImuJsonRecord jsonRec = gson.fromJson(imuArray.get(i), ImuJsonRecord.class);
+            ImuRecord record = new ImuRecord();
+            record.relativeTimestamp = jsonRec.relativeTimestamp;
+            if (jsonRec.acc != null) {
+                record.accX = jsonRec.acc.x;
+                record.accY = jsonRec.acc.y;
+                record.accZ = jsonRec.acc.z;
+            }
+            if (jsonRec.gyr != null) {
+                record.gyrX = jsonRec.gyr.x;
+                record.gyrY = jsonRec.gyr.y;
+                record.gyrZ = jsonRec.gyr.z;
+            }
+            if (jsonRec.rotationVector != null) {
+                record.rotationVectorX = jsonRec.rotationVector.x;
+                record.rotationVectorY = jsonRec.rotationVector.y;
+                record.rotationVectorZ = jsonRec.rotationVector.z;
+                record.rotationVectorW = jsonRec.rotationVector.w;
+            }
+            imuList.add(record);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to parse IMU record " + i + ": " + e.getMessage());
+        }
     }
     return imuList;
 }/** Parses PDR data from JSON. */
@@ -215,18 +413,60 @@ private static List<PdrRecord> parsePdrData(JsonArray pdrArray) {
     if (pdrArray == null) return pdrList;
     Gson gson = new Gson();
     for (int i = 0; i < pdrArray.size(); i++) {
-        PdrRecord record = gson.fromJson(pdrArray.get(i), PdrRecord.class);
-        pdrList.add(record);
+        try {
+            PdrRecord record = gson.fromJson(pdrArray.get(i), PdrRecord.class);
+            pdrList.add(record);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to parse PDR record " + i + ": " + e.getMessage());
+        }
     }
     return pdrList;
-}/** Parses GNSS data from JSON. */
+}
+
+/** 🆕 Parses Fused Positions data from JSON - uses GNSSPosition structure. */
+private static List<FusedPositionRecord> parseFusedPositions(JsonArray fusedArray) {
+    List<FusedPositionRecord> fusedList = new ArrayList<>();
+    if (fusedArray == null) return fusedList;
+    Gson gson = new Gson();
+    for (int i = 0; i < fusedArray.size(); i++) {
+        try {
+            JsonObject entry = fusedArray.get(i).getAsJsonObject();
+            FusedPositionRecord record = new FusedPositionRecord();
+            record.relativeTimestamp = entry.has("relativeTimestamp") ? entry.get("relativeTimestamp").getAsLong() : 0;
+            record.latitude = entry.has("latitude") ? entry.get("latitude").getAsDouble() : 0.0;
+            record.longitude = entry.has("longitude") ? entry.get("longitude").getAsDouble() : 0.0;
+            // Only add if we have valid coordinates
+            if (record.latitude != 0.0 || record.longitude != 0.0) {
+                fusedList.add(record);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to parse fused position record " + i + ": " + e.getMessage());
+        }
+    }
+    return fusedList;
+}
+
+/** Parses GNSS data from JSON - handles protobuf nested structure. */
 private static List<GnssRecord> parseGnssData(JsonArray gnssArray) {
     List<GnssRecord> gnssList = new ArrayList<>();
     if (gnssArray == null) return gnssList;
     Gson gson = new Gson();
     for (int i = 0; i < gnssArray.size(); i++) {
-        GnssRecord record = gson.fromJson(gnssArray.get(i), GnssRecord.class);
-        gnssList.add(record);
+        try {
+            GnssJsonRecord jsonRec = gson.fromJson(gnssArray.get(i), GnssJsonRecord.class);
+            GnssRecord record = new GnssRecord();
+            if (jsonRec.position != null) {
+                record.relativeTimestamp = jsonRec.position.relativeTimestamp;
+                record.latitude = jsonRec.position.latitude;
+                record.longitude = jsonRec.position.longitude;
+            }
+            // Only add if we have valid coordinates
+            if (record.latitude != 0.0 || record.longitude != 0.0) {
+                gnssList.add(record);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to parse GNSS record " + i + ": " + e.getMessage());
+        }
     }
     return gnssList;
 }/** Finds the closest IMU record to the given timestamp. */
